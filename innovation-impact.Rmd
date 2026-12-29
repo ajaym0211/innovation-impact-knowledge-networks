@@ -1,0 +1,1482 @@
+---
+title: "Predicting Innovation Impact in Knowledge Networks"
+subtitle: "ITAO7103 Advanced Analytics & Machine Learning — Assignment 2"
+author: "Ajay Mohan - 40495807"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 4
+    number_sections: true
+    highlight: tango
+    latex_engine: xelatex
+    keep_tex: false
+    extra_dependencies:
+      - booktabs
+      - longtable
+      - array
+      - multirow
+      - xcolor
+      - colortbl
+      - wrapfig
+      - float
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float: true
+    toc_depth: 4
+    code_folding: show
+    number_sections: true
+fontsize: 12pt
+geometry: margin=1in 
+header-includes:
+  - \usepackage{etoolbox}
+  - \pretocmd{\tableofcontents}{\clearpage}{}{}
+---
+
+\newpage
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 6, eval = TRUE)
+
+# Packages 
+library(tidyverse)
+library(corrplot)
+library(glmnet)
+library(rpart); library(rpart.plot)
+library(randomForest); library(pdp)
+library(e1071)
+library(caret)
+library(pROC)
+library(cluster)
+library(knitr); library(kableExtra)
+library(patchwork)
+# Do NOT call library(MASS) — use MASS::lda() prefix only
+
+# Conflict resolution
+select <- dplyr::select
+margin <- ggplot2::margin
+
+# Custom theme 
+COL_HIGH <- "#2166AC"   # high-citation / positive
+COL_LOW  <- "#D6604D"   # low-citation  / negative
+COL_POS  <- "#4DAC26"   # positive coefficient
+COL_NEG  <- "#D01C8B"   # negative coefficient
+
+inn_theme <- function() {
+  theme_minimal(base_size = 12) +
+    theme(
+      plot.title    = element_text(face = "bold", size = 13),
+      plot.subtitle = element_text(colour = "grey40", size = 10),
+      axis.title    = element_text(size = 10),
+      panel.grid.minor = element_blank(),
+      legend.position  = "bottom"
+    )
+}
+
+# kable helper 
+kb <- function(x, cap = "", ...) {
+  if (knitr::is_latex_output()) {
+    cap <- gsub("%", "\\\\%", cap)
+    cap <- gsub("_", "\\\\_", cap)
+    kable(x, caption = cap, digits = 3, booktabs = TRUE, ...) %>%
+      kable_styling(latex_options = c("striped", "hold_position", "scale_down"),
+                    full_width = FALSE, font_size = 9)
+  } else {
+    kable(x, caption = cap, digits = 3, ...) %>%
+      kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                    full_width = FALSE, font_size = 12)
+  }
+}
+```
+
+#  Load & validate 
+
+```{r load-data, eval=TRUE}
+DATA_PATH <- "pubmed_enhanced_major_B_2008_2009_enhanced_merged_func1_func2_network_features_Assignment2_selected_rows_final.csv"
+
+df_full <- read_csv(DATA_PATH, show_col_types = FALSE) %>%
+  # Fill structural NAs in author-network columns (single-author records)
+  mutate(across(c(Degree_Avg, Betweenness_Avg, PageRank_Avg, Core_Number_Avg),
+                ~ replace_na(., 0))) %>%
+  # Derived targets
+  mutate(
+    LogCited            = log(CitedCount + 1),
+    HighCitation        = as.integer(CitedCount > median(CitedCount, na.rm = TRUE)),
+    HasCommercialImpact = as.integer(CommercialCitations > 0)
+  )
+
+# Confirm BridgingScore_Mean and BridgingPairs are 100% zero (constant columns)
+stopifnot(all(df_full$BridgingScore_Mean == 0))
+stopifnot(all(df_full$BridgingPairs == 0))
+
+# Active subset: rows where novelty is defined
+df_active <- df_full %>% filter(NoveltyScore_v1 > 0)
+
+cat(sprintf("df_full:   %d rows x %d cols\n", nrow(df_full), ncol(df_full)))
+cat(sprintf("df_active: %d rows (%.1f%% of full)\n",
+            nrow(df_active), 100 * nrow(df_active) / nrow(df_full)))
+cat(sprintf("Year range: %d - %d (%d unique values)\n",
+            min(df_full$Year), max(df_full$Year), length(unique(df_full$Year))))
+cat(sprintf("CitedCount median: %.0f | HasCommercial rate: %.1f%%\n",
+            median(df_full$CitedCount), 100 * mean(df_full$HasCommercialImpact)))
+```
+
+--- 
+
+\newpage
+
+# Part 1: Exploratory Data Analysis and LASSO Regression 
+
+This report analyses a PubMed dataset of 24,468 biomedical papers (2008--2009) to identify structural and novelty-based predictors of citation impact and commercial translation. Two analytical tracks are maintained: `df_full` retains all records for descriptive analysis of targets and counts; `df_active` filters to 12,040 records where novelty is defined (`NoveltyScore_v1 > 0`). Collaboration-network NA values (`Degree_Avg`, `Core_Number_Avg`, `PageRank_Avg`, `Betweenness_Avg`) are filled with zero before filtering.
+
+## 1.1 Exploratory Data Analysis
+
+### 1.1.1 Structural Zero Diagnostic
+
+```{r p1-zero-diag, eval=TRUE}
+zero_cols <- c("NoveltyScore_v1", "NoveltyScore_v2", "NoveltyScore_v3",
+               "BridgingScore_Mean", "Consolidation_Mean", "Clustering_Mean",
+               "CorePosition_Mean", "TopicPairs", "CombinationNovelty",
+               "BridgingPairs")
+
+zero_tbl <- tibble(
+  Variable   = zero_cols,
+  Zero_Rate  = sapply(df_full[zero_cols], function(x) round(mean(x == 0), 3)),
+  N_Zeros    = sapply(df_full[zero_cols], function(x) sum(x == 0)),
+  Status     = ifelse(sapply(df_full[zero_cols], function(x) mean(x == 0)) == 1,
+                      "CONSTANT - dropped",
+                      "Structural zeros - df_active filter")
+)
+
+kb(zero_tbl, "Structural zero rates across novelty and knowledge network variables")
+```
+
+### 1.1.2 Correlation Heatmap
+
+```{r p1-corr, eval=TRUE, fig.height=8, fig.width=9}
+# Use df_full; drop the two constant columns before computing correlations
+num_cols <- df_full %>%
+  select(CitedCount, AuthorCount, TopicCount, DomainCount,
+         NoveltyScore_v1, NoveltyScore_v2, NoveltyScore_v3,
+         CombinationNovelty,
+         Consolidation_Mean, Clustering_Mean,
+         CorePosition_Mean, TopicPairs,
+         Degree_Avg, Core_Number_Avg, PageRank_Avg, Betweenness_Avg) %>%
+  as.matrix()
+
+cor_mat <- cor(num_cols, use = "pairwise.complete.obs")
+
+corrplot(cor_mat,
+         method      = "color",
+         type        = "upper",
+         tl.cex      = 0.75,
+         tl.col      = "black",
+         addCoef.col = "black",
+         number.cex  = 0.50,
+         diag        = FALSE,
+         col         = colorRampPalette(c(COL_LOW, "white", COL_HIGH))(200),
+         title       = "Correlation matrix — all numeric predictors (df_full)",
+         mar         = c(0, 0, 1.5, 0))
+
+# High-correlation pairs (|r| > 0.7, excluding self)
+high_pairs <- which(abs(cor_mat) > 0.7 & abs(cor_mat) < 1, arr.ind = TRUE)
+high_df <- tibble(
+  V1 = rownames(cor_mat)[high_pairs[, 1]],
+  V2 = colnames(cor_mat)[high_pairs[, 2]],
+  r  = round(cor_mat[high_pairs], 3)
+) %>% filter(V1 < V2) %>% arrange(desc(abs(r)))
+
+kb(high_df, "Variable pairs with |r| > 0.7")
+```
+
+### 1.1.3 Scatter Plots: LogCited vs Key Predictors
+
+```{r p1-scatter, eval=TRUE, fig.height=8}
+df_plot <- df_full %>%
+  select(LogCited, NoveltyScore_v1, CorePosition_Mean,
+         Degree_Avg, Consolidation_Mean, AuthorCount, TopicCount) %>%
+  pivot_longer(-LogCited, names_to = "Predictor", values_to = "Value")
+
+ggplot(df_plot, aes(Value, LogCited)) +
+  geom_point(alpha = 0.15, size = 0.4, colour = "grey50") +
+  geom_smooth(method = "loess", formula = y ~ x, se = FALSE, colour = COL_HIGH, linewidth = 0.9) +
+  facet_wrap(~ Predictor, scales = "free_x", ncol = 3) +
+  labs(title    = "log(CitedCount + 1) vs key predictors",
+       subtitle = "LOESS smoother reveals non-linear patterns (df_full)",
+       x = NULL, y = "log(CitedCount + 1)") +
+  inn_theme()
+```
+
+### 1.1.4 Distribution of CitedCount: Raw vs Log-Transformed
+
+```{r p1-citeddist, eval=TRUE, fig.height=4}
+g_raw <- ggplot(df_full, aes(CitedCount)) +
+  geom_histogram(bins = 60, fill = COL_HIGH, colour = "white", alpha = 0.85) +
+  labs(title = "Raw CitedCount",
+       subtitle = sprintf("Skewness = %.2f", e1071::skewness(df_full$CitedCount)),
+       x = "CitedCount", y = "Count") +
+  inn_theme()
+
+g_log <- ggplot(df_full, aes(LogCited)) +
+  geom_histogram(bins = 60, fill = COL_LOW, colour = "white", alpha = 0.85) +
+  labs(title = "log(CitedCount + 1)",
+       subtitle = sprintf("Skewness = %.2f", e1071::skewness(df_full$LogCited)),
+       x = "log(CitedCount + 1)", y = "Count") +
+  inn_theme()
+
+g_raw + g_log
+```
+
+### 1.1.5 (Beyond Requirements) Citation Quartile Profiles by Predictor Group
+
+```{r p1-quartile-profiles, eval=TRUE, fig.height=5}
+df_q <- df_active %>%
+  mutate(CitationQ = factor(dplyr::ntile(CitedCount, 4),
+                            levels = 1:4, labels = c("Q1","Q2","Q3","Q4"))) %>%
+  select(CitationQ, NoveltyScore_v1, CorePosition_Mean,
+         Degree_Avg, Consolidation_Mean) %>%
+  pivot_longer(-CitationQ, names_to = "Variable", values_to = "Value")
+
+ggplot(df_q, aes(CitationQ, Value, fill = CitationQ)) +
+  geom_boxplot(outlier.size = 0.3, outlier.alpha = 0.4) +
+  facet_wrap(~ Variable, scales = "free_y", ncol = 2) +
+  scale_fill_manual(values = c("#D1E5F0","#92C5DE","#4393C3","#2166AC")) +
+  labs(title    = "Predictor distributions by citation quartile (df_active)",
+       subtitle = "Monotonic rise in core position; modest novelty signal",
+       x = "Citation quartile", y = NULL, fill = "Quartile") +
+  inn_theme()
+```
+
+The correlation heatmap identifies 17 pairs exceeding |r| = 0.70. The strongest are `Clustering_Mean`/`CorePosition_Mean` (r = 0.93) and `Core_Number_Avg`/`Degree_Avg` (r = 0.93), both measuring overlapping aspects of network position. All three `NoveltyScore` versions correlate at r = 1.00 with each other and load strongly onto `TopicPairs` (r = 0.86). Including collinear predictors simultaneously in an additive model would inflate coefficients and distort variable attribution; LASSO handles this by shrinking redundant predictors toward zero. Bivariate correlations with `CitedCount` peak at r = 0.23 (`AuthorCount`), indicating that citation impact depends on non-linear and interactive effects rather than simple main effects.
+
+LOESS smoothers reveal two important patterns. `AuthorCount` traces an inverted-U rising to a peak around 10--15 co-authors before declining consistent with Wuchty et al.'s (2007) team-advantage finding and with coordination-cost diminishing returns at large team sizes. `CorePosition_Mean` shows a monotonic positive relationship that accelerates at high values, consistent with Burt's (1992) compounding structural advantage argument. `NoveltyScore_v1` is largely flat with a slight positive gradient above 0.50.
+
+Raw `CitedCount` has skewness of 11.32. The log transformation `log(CitedCount + 1)` reduces this to -0.12, producing a near-symmetric distribution suitable for continuous modelling. All regression and tree-based models use `LogCited`. Citation quartile boxplots confirm that `CorePosition_Mean` rises monotonically across quartiles with little interquartile overlap at the extremes; `NoveltyScore_v1` increases more weakly and noisily, consistent with Uzzi et al.'s (2013) non-linear novelty-impact relationship.
+
+
+---
+
+## 1.2 LASSO Regression for Feature Selection
+
+```{r p1-lasso-prep, eval=TRUE}
+# Columns to exclude from predictor matrix
+EXCLUDE <- c("RecordID", "CitedCount", "LogCited",
+             "CommercialCitations", "HasCommercialImpact", "HighCitation",
+             "BridgingScore_Mean", "BridgingPairs")   # constant columns
+
+y_lasso <- df_active$LogCited
+X_lasso <- df_active %>%
+  select(-all_of(EXCLUDE)) %>%
+  as.matrix()
+
+cat("LASSO predictor matrix:", nrow(X_lasso), "rows x", ncol(X_lasso), "cols\n")
+cat("Predictors:", paste(colnames(X_lasso), collapse = ", "), "\n")
+```
+
+### 1.2.1 Baseline LASSO: All Predictors
+
+```{r p1-lasso-fit, eval=TRUE, fig.height=4}
+set.seed(42)
+cvfit <- cv.glmnet(X_lasso, y_lasso, alpha = 1, nfolds = 10, standardize = TRUE)
+
+# CV error plot
+plot(cvfit)
+title("10-fold CV: LASSO on df_active — all predictors", line = 2.5)
+abline(v = log(cvfit$lambda.min), col = COL_HIGH, lty = 2)
+cat(sprintf("lambda.min = %.5f  |  lambda.1se = %.5f\n",
+            cvfit$lambda.min, cvfit$lambda.1se))
+cat(sprintf("Min CV-MSE (lambda.min) = %.4f\n",
+            min(cvfit$cvm)))
+```
+
+```{r p1-lasso-path, eval=TRUE, fig.height=5}
+fit_path <- glmnet(X_lasso, y_lasso, alpha = 1, standardize = TRUE)
+plot(fit_path, xvar = "lambda", label = TRUE)
+abline(v = log(cvfit$lambda.min), col = COL_HIGH, lty = 2, lwd = 1.5)
+abline(v = log(cvfit$lambda.1se), col = COL_LOW,  lty = 2, lwd = 1.5)
+legend("topright", legend = c("lambda.min", "lambda.1se"),
+       col = c(COL_HIGH, COL_LOW), lty = 2, bty = "n")
+title("LASSO coefficient paths", line = 2.5)
+```
+
+```{r p1-lasso-coefs, eval=TRUE}
+coef_min <- coef(cvfit, s = "lambda.min")
+coef_df <- tibble(
+  Predictor   = rownames(coef_min)[-1],          # drop intercept
+  Coefficient = as.numeric(coef_min)[-1]
+) %>%
+  filter(Coefficient != 0) %>%
+  arrange(desc(abs(Coefficient))) %>%
+  mutate(Direction = ifelse(Coefficient > 0, "Positive", "Negative"))
+
+kb(coef_df, "LASSO selected predictors at lambda.min (baseline model)")
+```
+
+```{r p1-lasso-coef-plot, eval=TRUE, fig.height=5}
+ggplot(coef_df, aes(x = reorder(Predictor, abs(Coefficient)),
+                    y = Coefficient, fill = Direction)) +
+  geom_col(alpha = 0.9) +
+  scale_fill_manual(values = c("Positive" = COL_POS, "Negative" = COL_NEG)) +
+  coord_flip() +
+  labs(title    = "LASSO standardised coefficients at lambda.min",
+       subtitle = sprintf("%d predictors retained (df_active, n = %d)",
+                          nrow(coef_df), nrow(df_active)),
+       x = NULL, y = "Coefficient", fill = NULL) +
+  inn_theme()
+```
+
+### 1.2.2 Three-Novelty Comparison
+
+```{r p1-novelty-compare, eval=TRUE}
+fit_novelty <- function(df, novelty_var, seed = 42) {
+  drop_others <- setdiff(c("NoveltyScore_v1", "NoveltyScore_v2", "NoveltyScore_v3"),
+                         novelty_var)
+  X <- df %>%
+    select(-all_of(c(EXCLUDE, drop_others))) %>%
+    as.matrix()
+  y <- df$LogCited
+  set.seed(seed)
+  cv.glmnet(X, y, alpha = 1, nfolds = 10, standardize = TRUE)
+}
+
+fits_nov <- list(
+  NoveltyScore_v1 = fit_novelty(df_active, "NoveltyScore_v1"),
+  NoveltyScore_v2 = fit_novelty(df_active, "NoveltyScore_v2"),
+  NoveltyScore_v3 = fit_novelty(df_active, "NoveltyScore_v3")
+)
+
+novelty_tbl <- tibble(
+  Novelty_Measure = c("NoveltyScore_v1 (basic)",
+                      "NoveltyScore_v2 (time-weighted)",
+                      "NoveltyScore_v3 (recent-weighted)"),
+  CV_MSE_lambda_min = sapply(fits_nov, function(f) round(min(f$cvm), 4)),
+  Lambda_min        = sapply(fits_nov, function(f) round(f$lambda.min, 5)),
+  N_predictors      = sapply(fits_nov, function(f) {
+    cf <- coef(f, s = "lambda.min")
+    sum(cf[-1] != 0)
+  })
+)
+
+kb(novelty_tbl, "LASSO comparison: three novelty measures (df_active)")
+best_nov <- names(which.min(sapply(fits_nov, function(f) min(f$cvm))))
+cat("Best novelty measure by CV-MSE:", best_nov, "\n")
+```
+
+### 1.2.3 (Beyond Requirements) Selected vs Dropped Variables — Visual Summary
+
+```{r p1-selected-dropped, eval=TRUE, fig.height=4}
+all_preds <- colnames(X_lasso)
+selected  <- coef_df$Predictor
+
+sel_df <- tibble(
+  Predictor = all_preds,
+  Status    = ifelse(all_preds %in% selected, "Selected", "Dropped")
+)
+
+ggplot(sel_df, aes(x = reorder(Predictor, Status == "Selected"),
+                   y = 1, fill = Status)) +
+  geom_col(width = 0.7) +
+  scale_fill_manual(values = c("Selected" = COL_HIGH, "Dropped" = "grey80")) +
+  coord_flip() +
+  labs(title    = "LASSO variable selection at lambda.min",
+       subtitle = sprintf("%d of %d predictors retained",
+                          sum(sel_df$Status == "Selected"), nrow(sel_df)),
+       x = NULL, y = NULL, fill = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_blank(),
+        panel.grid  = element_blank(),
+        legend.position = "bottom")
+```
+
+### 1.2.4 Subset LASSO: Interdisciplinary vs Mono-domain
+
+```{r p1-subset-lasso, eval=TRUE}
+df_inter <- df_active %>% filter(DomainCount > 1)
+df_mono  <- df_active %>% filter(DomainCount == 1)
+
+# Use best novelty measure identified above
+cv_inter <- fit_novelty(df_inter, best_nov)
+cv_mono  <- fit_novelty(df_mono,  best_nov)
+
+get_selected <- function(cv_obj) {
+  cf <- coef(cv_obj, s = "lambda.min")
+  rownames(cf)[which(cf != 0 & rownames(cf) != "(Intercept)")]
+}
+
+subset_tbl <- tibble(
+  Subset          = c(sprintf("Interdisciplinary (DomainCount > 1, n = %d)", nrow(df_inter)),
+                      sprintf("Mono-domain (DomainCount = 1, n = %d)", nrow(df_mono))),
+  CV_MSE          = round(c(min(cv_inter$cvm), min(cv_mono$cvm)), 4),
+  N_selected      = c(length(get_selected(cv_inter)), length(get_selected(cv_mono))),
+  Selected_vars   = c(paste(get_selected(cv_inter), collapse = ", "),
+                      paste(get_selected(cv_mono),  collapse = ", "))
+)
+
+kb(subset_tbl, sprintf("Subset LASSO comparison using %s (lambda.min)", best_nov))
+```
+
+```{r p1-subset-venn, eval=TRUE}
+sel_inter <- get_selected(cv_inter)
+sel_mono  <- get_selected(cv_mono)
+
+venn_tbl <- tibble(
+  Category          = c("Both subsets", "Interdisciplinary only", "Mono-domain only"),
+  Variables         = c(
+    paste(intersect(sel_inter, sel_mono), collapse = ", "),
+    paste(setdiff(sel_inter, sel_mono), collapse = ", "),
+    paste(setdiff(sel_mono, sel_inter), collapse = ", ")
+  ),
+  N = c(length(intersect(sel_inter, sel_mono)),
+        length(setdiff(sel_inter, sel_mono)),
+        length(setdiff(sel_mono,  sel_inter)))
+)
+
+kb(venn_tbl, "Variable selection overlap: interdisciplinary vs mono-domain subsets")
+```
+
+Ten-fold cross-validation selects $\lambda_{\text{min}}$ = 0.00044 (CV-MSE = 1.42), retaining 15 of 16 predictors. `Year` is the only variable zeroed out --- only two unique values (2008--2009) exist across the dataset. `PageRank_Avg` and `Betweenness_Avg` carry large raw coefficients (66,094 and 191) due to their compressed scale, not their importance. Among comparably scaled predictors, `Clustering_Mean` (-1.01) and `CombinationNovelty` (-0.27) are the strongest negative effects; `TopicCount` (0.13) and `NoveltyScore_v1` (0.12) are the strongest positive ones. The negative coefficient on `Clustering_Mean` aligns with Fleming's (2001) breadth-depth argument: specialisation within a tightly clustered knowledge domain limits citation reach to a narrow audience.
+
+All three novelty measures produce identical CV-MSE (1.421) with the same number of retained predictors. The two-year observation window eliminates meaningful leverage for temporal reweighting; `NoveltyScore_v1` is carried forward as the most parsimonious choice.
+
+The subset LASSO shows that mono-domain papers are more predictable (CV-MSE = 1.33) than interdisciplinary ones (1.51), reflecting more stable citation norms within a single domain. `DomainCount` is retained only in the interdisciplinary model, where it varies meaningfully. The shared predictor core novelty, network position, author count, topic breadth --- is used for all subsequent modelling.
+
+
+---
+
+\newpage
+
+# Part 2: Non-linear Modelling — Tree-Based Methods
+
+> **Choice justification:** The LOESS smoothers in Part 1 showed clear non-linear,saturating relationships between `LogCited` and both novelty and network variables. The high intercorrelation among novelty measures (|r| up to 0.95) also makes tree-based splitting more appropriate than additive linear models,which cannot natively handle interactions or threshold effects. Decision trees and random forests require no distributional assumptions, handle skewed predictors without transformation, and naturally capture the inverted-U relationship predicted by Uzzi et al. (2013).
+
+## 2.1 Train/Test Split
+
+```{r p2-split, eval=TRUE}
+set.seed(42)
+split_idx <- createDataPartition(df_active$HighCitation, p = 0.7, list = FALSE)
+tr <- df_active[ split_idx, ]
+te <- df_active[-split_idx, ]
+
+cat(sprintf("Training: %d rows | Test: %d rows\n", nrow(tr), nrow(te)))
+cat(sprintf("HighCitation rate — train: %.3f | test: %.3f\n",
+            mean(tr$HighCitation), mean(te$HighCitation)))
+
+# Predictor set: LASSO-selected variables from Part 1 (coef_df carries over)
+# Drop any novelty alternates not chosen as best_nov
+tree_preds <- coef_df$Predictor
+cat("Tree/RF predictor set:\n", paste(tree_preds, collapse = ", "), "\n")
+```
+
+---
+
+## 2.2 Decision Tree
+
+### 2.2.1 Fit and Prune
+
+```{r p2-tree-fit, eval=TRUE}
+tree_formula <- as.formula(
+  paste("LogCited ~", paste(tree_preds, collapse = " + "))
+)
+
+set.seed(42)
+tree_full <- rpart(tree_formula, data = tr,
+                   method = "anova",
+                   control = rpart.control(cp = 0, minsplit = 20,
+                                           minbucket = 7, xval = 10))
+
+# Optimal cp: 1-SE rule from cross-validation table
+cp_tbl   <- as.data.frame(tree_full$cptable)
+best_row <- which.min(cp_tbl$xerror)
+cp_1se   <- cp_tbl$xerror[best_row] + cp_tbl$xstd[best_row]
+opt_cp   <- cp_tbl$CP[min(which(cp_tbl$xerror <= cp_1se))]
+
+cat(sprintf("Optimal cp (1-SE rule): %.6f\n", opt_cp))
+
+tree_pruned <- prune(tree_full, cp = opt_cp)
+cat(sprintf("Pruned tree: %d terminal nodes\n",
+            sum(tree_pruned$frame$var == "<leaf>")))
+```
+
+```{r p2-tree-cptable, eval=TRUE}
+cp_display <- cp_tbl %>%
+  mutate(across(where(is.numeric), ~ round(., 5))) %>%
+  head(12)
+
+kb(cp_display, "Decision tree cross-validation table (top 12 rows)")
+```
+
+### 2.2.2 Tree Visualisation
+
+```{r p2-tree-plot, eval=TRUE, fig.height=6, fig.width=11}
+rpart.plot(tree_pruned,
+           type    = 4,
+           extra   = 101,
+           under   = TRUE,
+           fallen.leaves = TRUE,
+           shadow.col    = "grey80",
+           cex     = 0.72,
+           main    = "Pruned decision tree — log(CitedCount + 1)")
+```
+
+### 2.2.3 Top Splits
+
+```{r p2-tree-splits, eval=TRUE}
+frame_df <- tree_pruned$frame %>%
+  filter(var != "<leaf>") %>%
+  rownames_to_column("Node") %>%
+  select(Node, Variable = var, N = n, Deviance = dev,
+         Mean_Response = yval) %>%
+  mutate(across(where(is.numeric), ~ round(., 4))) %>%
+  arrange(as.numeric(Node))
+
+kb(head(frame_df, 8), "Top decision tree splits (internal nodes, ordered by depth)")
+```
+
+The pruned tree (10 terminal nodes, cp = 0.0035) splits first on `AuthorCount < 2`, isolating solo-authored papers with mean log-citation = 1.5 against an overall mean of 2.6 consistent with Wuchty et al.'s (2007) team-performance finding. Among multi-author papers, `TopicCount` and `Core_Number_Avg` drive the next-level splits: papers with broad topic coverage ($\geq$15 topics) and high author core numbers reach predicted log-citations of 3.0 and above. Thematic breadth generates the highest impact only when authors are embedded in central citation networks, where novel combinations become visible to citing researchers. `NoveltyScore_v1` and `Consolidation_Mean` enter at depths four and five, consistent with their modest LASSO effects.
+
+
+---
+
+## 2.3 Random Forest
+
+### 2.3.1 Fit and OOB Error
+
+```{r p2-rf-fit, eval=TRUE}
+rf_formula <- as.formula(
+  paste("LogCited ~", paste(tree_preds, collapse = " + "))
+)
+
+set.seed(42)
+m_rf <- randomForest(rf_formula, data = tr,
+                     ntree     = 500,
+                     mtry      = max(1, floor(length(tree_preds) / 3)),
+                     importance = TRUE,
+                     keep.forest = TRUE)
+
+cat("Random Forest summary:\n")
+print(m_rf)
+cat(sprintf("\nmtry = %d  |  ntree = 500  |  OOB MSE = %.4f  |  OOB R² = %.4f\n",
+            m_rf$mtry,
+            tail(m_rf$mse, 1),
+            tail(m_rf$rsq, 1)))
+```
+
+### 2.3.2 Variable Importance
+
+```{r p2-rf-importance, eval=TRUE, fig.height=5}
+imp_df <- importance(m_rf, type = 1) %>%    # %IncMSE (permutation importance)
+  as.data.frame() %>%
+  rownames_to_column("Predictor") %>%
+  rename(PctIncMSE = `%IncMSE`) %>%
+  arrange(desc(PctIncMSE))
+
+kb(imp_df, "Random forest variable importance (% increase in MSE on permutation)")
+
+ggplot(imp_df, aes(x = reorder(Predictor, PctIncMSE),
+                   y = PctIncMSE,
+                   fill = PctIncMSE > 0)) +
+  geom_col(alpha = 0.9) +
+  scale_fill_manual(values = c("FALSE" = COL_NEG, "TRUE" = COL_HIGH),
+                    guide = "none") +
+  coord_flip() +
+  labs(title    = "Random forest variable importance",
+       subtitle = "% increase in OOB MSE when predictor is permuted (ntree = 500)",
+       x = NULL, y = "% Increase in MSE") +
+  inn_theme()
+```
+
+```{r p2-rf-oob-convergence, eval=TRUE, fig.height=4}
+# OOB MSE as a function of number of trees
+oob_df <- tibble(
+  ntree = seq_along(m_rf$mse),
+  OOB_MSE = m_rf$mse
+)
+
+ggplot(oob_df, aes(ntree, OOB_MSE)) +
+  geom_line(colour = COL_HIGH, linewidth = 0.8) +
+  geom_hline(yintercept = tail(m_rf$mse, 1),
+             linetype = "dashed", colour = COL_LOW) +
+  labs(title    = "OOB MSE convergence as ntree grows",
+       subtitle = sprintf("Stabilises near %.4f — 500 trees is sufficient",
+                          tail(m_rf$mse, 1)),
+       x = "Number of trees", y = "OOB MSE") +
+  inn_theme()
+```
+
+The forest achieves OOB MSE = 1.42 and R$^2$ = 0.186 (ntree = 500, mtry = 5). Permutation importance ranks `Consolidation_Mean`, `CombinationNovelty`, and `Clustering_Mean` highest all variables that LASSO assigned small coefficients. This divergence reflects the forest's ability to capture interaction effects that additive models cannot. The strong importance of knowledge-network cohesion measures aligns with Liu et al.'s (2018) elite-cluster findings. `DomainCount` ranks last (8.8% MSE increase), consistent with its LASSO performance.
+
+
+---
+
+## 2.4 Model Comparison: Decision Tree vs Random Forest
+
+```{r p2-compare, eval=TRUE}
+# Predict on held-out test set
+pred_tree <- predict(tree_pruned, newdata = te)
+pred_rf   <- predict(m_rf,        newdata = te)
+
+mse_tree <- mean((te$LogCited - pred_tree)^2)
+mse_rf   <- mean((te$LogCited - pred_rf)^2)
+
+r2_tree <- 1 - sum((te$LogCited - pred_tree)^2) /
+               sum((te$LogCited - mean(te$LogCited))^2)
+r2_rf   <- 1 - sum((te$LogCited - pred_rf)^2) /
+               sum((te$LogCited - mean(te$LogCited))^2)
+
+compare_tbl <- tibble(
+  Model              = c("Pruned Decision Tree", "Random Forest (ntree = 500)"),
+  Test_MSE           = round(c(mse_tree, mse_rf), 4),
+  Test_RMSE          = round(c(sqrt(mse_tree), sqrt(mse_rf)), 4),
+  Test_R2            = round(c(r2_tree, r2_rf), 4),
+  OOB_MSE            = c(NA, round(tail(m_rf$mse, 1), 4)),
+  Terminal_nodes_mtry = c(sum(tree_pruned$frame$var == "<leaf>"), m_rf$mtry)
+)
+
+kb(compare_tbl, "Model comparison: test-set performance (df_active, 70/30 split)")
+```
+
+---
+
+## 2.5 Partial Dependence Plots
+
+```{r p2-pdp-novelty, eval=TRUE, fig.height=4}
+p_nov <- partial(m_rf,
+                 pred.var = best_nov,
+                 plot     = FALSE,
+                 train    = tr)
+
+g_nov <- ggplot(as.data.frame(p_nov),
+                aes(x = .data[[best_nov]], y = yhat)) +
+  geom_line(colour = COL_HIGH, linewidth = 1) +
+  geom_rug(sides = "b", alpha = 0.15) +
+  labs(title    = sprintf("PDP: %s", best_nov),
+       subtitle = "Marginal effect on log(CitedCount + 1) — RF model",
+       x = best_nov, y = "Partial dependence") +
+  inn_theme()
+
+p_core <- partial(m_rf,
+                  pred.var = "CorePosition_Mean",
+                  plot     = FALSE,
+                  train    = tr)
+
+g_core <- ggplot(as.data.frame(p_core),
+                 aes(CorePosition_Mean, yhat)) +
+  geom_line(colour = COL_LOW, linewidth = 1) +
+  geom_rug(sides = "b", alpha = 0.15) +
+  labs(title    = "PDP: CorePosition_Mean",
+       subtitle = "Marginal effect on log(CitedCount + 1) — RF model",
+       x = "CorePosition_Mean", y = "Partial dependence") +
+  inn_theme()
+
+g_nov + g_core
+```
+
+### 2.5.1 (Beyond Requirements) 2D Interaction PDP: Novelty x Core Position
+
+```{r p2-pdp-2d, eval=TRUE, fig.height=5}
+set.seed(42)
+pdp_train <- tr[sample(nrow(tr), 2000), ]
+
+p_2d <- partial(m_rf,
+                pred.var        = c(best_nov, "CorePosition_Mean"),
+                plot            = FALSE,
+                chull.train     = TRUE,
+                train           = pdp_train,
+                grid.resolution = 20)
+
+ggplot(as.data.frame(p_2d),
+       aes(x = .data[[best_nov]], y = CorePosition_Mean, fill = yhat)) +
+  geom_tile() +
+  scale_fill_gradient2(
+    low  = COL_LOW,
+    mid  = "white",
+    high = COL_HIGH,
+    midpoint = median(as.data.frame(p_2d)$yhat),
+    name = "Partial\ndependence"
+  ) +
+  labs(title    = sprintf("2D PDP: %s x CorePosition_Mean", best_nov),
+       subtitle = "Interaction of novelty and knowledge-network core position on predicted log-citations",
+       x = best_nov, y = "CorePosition_Mean") +
+  inn_theme() +
+  theme(legend.position = "right")
+```
+
+The random forest outperforms the pruned decision tree on the held-out test set (R$^2$ = 0.181 vs 0.153; MSE = 1.409 vs 1.458). The gap reflects ensemble variance reduction: averaging 500 decorrelated trees eliminates noise that limits a single pruned tree. An R$^2$ of 0.18 is a realistic ceiling given the many unmeasured citation drivers journal prestige, review cycles, and field-specific norms.
+
+The partial dependence plot for `NoveltyScore_v1` shows a positive relationship that plateaus above a score of 0.75, providing partial support for Uzzi et al.'s (2013) inverted-U prediction; the descending arm is absent, likely because extreme novelty is underrepresented in a biomedical corpus. `CorePosition_Mean` shows a monotonically positive marginal effect that accelerates at high values. The 2D interaction PDP confirms that high novelty produces the largest citation gains only when paired with high core position, consistent with Fleming's (2001) breadth-depth complementarity argument.
+
+
+\newpage
+
+# Part 3: Classification — Predicting `HasCommercialImpact`
+
+## 3.1 Class Imbalance Diagnosis
+
+```{r p3-imbalance-diag, eval=TRUE}
+comm_tbl <- tibble(
+  Dataset      = c("df_full", "df_active"),
+  N_total      = c(nrow(df_full), nrow(df_active)),
+  N_positive   = c(sum(df_full$HasCommercialImpact),
+                   sum(df_active$HasCommercialImpact)),
+  Pct_positive = round(c(mean(df_full$HasCommercialImpact),
+                          mean(df_active$HasCommercialImpact)) * 100, 2)
+)
+
+kb(comm_tbl, "HasCommercialImpact class distribution: full vs active dataset")
+
+cat(sprintf(
+  "\nClass ratio in df_active: 1 positive per %.1f negatives\n",
+  (1 - mean(df_active$HasCommercialImpact)) / mean(df_active$HasCommercialImpact)
+))
+```
+
+```{r p3-imbalance-plot, eval=TRUE, fig.height=3.5}
+imb_df <- df_active %>%
+  count(HasCommercialImpact) %>%
+  mutate(Label    = ifelse(HasCommercialImpact == 1, "Positive\n(Commercial)", "Negative\n(No impact)"),
+         Fill_col = ifelse(HasCommercialImpact == 1, COL_HIGH, "grey75"),
+         Pct      = round(n / sum(n) * 100, 1))
+
+ggplot(imb_df, aes(Label, n, fill = Fill_col)) +
+  geom_col(width = 0.5, alpha = 0.9) +
+  geom_text(aes(label = sprintf("%d (%.1f%%)", n, Pct)),
+            vjust = -0.4, size = 3.8) +
+  scale_fill_identity() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title    = "HasCommercialImpact class distribution (df_active)",
+       subtitle = "Naive majority classifier achieves >90% accuracy — accuracy is misleading",
+       x = NULL, y = "Count") +
+  inn_theme()
+```
+
+`HasCommercialImpact` is positive for only 8.3% of `df_active` records (ratio 1:11). A naive majority classifier achieves 91.7% accuracy by predicting No uniformly accuracy is therefore discarded. Three strategies were considered: cost-sensitive learning (not directly available in `randomForest`); majority under-sampling (rejected it would discard most of the 8,428 training records); and minority up-sampling, selected as it preserves all training information. Up-sampling is applied to the training partition only, balancing classes to 7,720 each. The test set retains the natural 8.2% prevalence so that evaluation metrics reflect real deployment conditions.
+
+
+---
+
+## 3.2 Train/Test Split (Stratified on Target)
+
+```{r p3-split, eval=TRUE}
+set.seed(42)
+comm_idx <- createDataPartition(df_active$HasCommercialImpact, p = 0.7, list = FALSE)
+
+tr_comm <- df_active[ comm_idx, ]
+te_comm <- df_active[-comm_idx, ]
+
+cat(sprintf("Train: %d rows | Test: %d rows\n", nrow(tr_comm), nrow(te_comm)))
+cat(sprintf("Positive rate — train: %.3f | test: %.3f\n",
+            mean(tr_comm$HasCommercialImpact),
+            mean(te_comm$HasCommercialImpact)))
+
+# Factor target for classification
+tr_comm <- tr_comm %>%
+  mutate(HasCommercialImpact = factor(HasCommercialImpact,
+                                      levels = c(0, 1),
+                                      labels = c("No", "Yes")))
+te_comm <- te_comm %>%
+  mutate(HasCommercialImpact = factor(HasCommercialImpact,
+                                      levels = c(0, 1),
+                                      labels = c("No", "Yes")))
+```
+
+---
+
+## 3.3 Handling Class Imbalance: Up-sampling (Training Set Only)
+
+```{r p3-upsample, eval=TRUE}
+# Up-sample minority on training data ONLY — test set stays untouched
+set.seed(42)
+up_tr <- upSample(
+  x     = tr_comm %>% select(all_of(tree_preds)),
+  y     = tr_comm$HasCommercialImpact,
+  yname = "HasCommercialImpact"
+)
+
+cat(sprintf("Original train  — No: %d | Yes: %d\n",
+            sum(tr_comm$HasCommercialImpact == "No"),
+            sum(tr_comm$HasCommercialImpact == "Yes")))
+cat(sprintf("Upsampled train — No: %d | Yes: %d\n",
+            sum(up_tr$HasCommercialImpact == "No"),
+            sum(up_tr$HasCommercialImpact == "Yes")))
+```
+
+---
+
+## 3.4 Random Forest: `HasCommercialImpact`
+
+### 3.4.1 Fit on Upsampled Training Data
+
+```{r p3-rf-comm-fit, eval=TRUE}
+set.seed(42)
+m_rf_comm <- randomForest(
+  HasCommercialImpact ~ .,
+  data        = up_tr,
+  ntree       = 500,
+  mtry        = max(1, floor(length(tree_preds) / 3)),
+  importance  = TRUE,
+  keep.forest = TRUE
+)
+
+print(m_rf_comm)
+cat(sprintf("\nOOB error rate: %.4f\n", m_rf_comm$err.rate[500, "OOB"]))
+```
+
+### 3.4.2 Variable Importance
+
+```{r p3-rf-comm-importance, eval=TRUE, fig.height=5}
+imp_comm_df <- importance(m_rf_comm, type = 1) %>%
+  as.data.frame() %>%
+  rownames_to_column("Predictor") %>%
+  arrange(desc(MeanDecreaseAccuracy))
+
+kb(imp_comm_df, "RF variable importance — HasCommercialImpact (Mean Decrease Accuracy)")
+
+ggplot(imp_comm_df,
+       aes(x = reorder(Predictor, MeanDecreaseAccuracy),
+           y = MeanDecreaseAccuracy,
+           fill = MeanDecreaseAccuracy > 0)) +
+  geom_col(alpha = 0.9) +
+  scale_fill_manual(values = c("FALSE" = COL_NEG, "TRUE" = COL_HIGH),
+                    guide = "none") +
+  coord_flip() +
+  labs(title    = "RF variable importance — HasCommercialImpact",
+       subtitle = "Mean decrease in accuracy on permutation (upsampled training data)",
+       x = NULL, y = "Mean Decrease in Accuracy") +
+  inn_theme()
+```
+
+---
+
+## 3.5 Threshold Tuning (F1-Optimal)
+
+```{r p3-threshold-tune, eval=TRUE, fig.height=4}
+# Predicted probabilities on the original (non-upsampled) test set
+prob_comm <- predict(m_rf_comm, newdata = te_comm, type = "prob")[, "Yes"]
+
+# Sweep thresholds; compute Precision, Recall, F1 at each
+thresh_seq <- seq(0.05, 0.95, by = 0.01)
+
+thresh_df <- map(thresh_seq, function(thr) {
+  pred_class <- factor(ifelse(prob_comm >= thr, "Yes", "No"),
+                       levels = c("No", "Yes"))
+  tp     <- sum(pred_class == "Yes" & te_comm$HasCommercialImpact == "Yes")
+  fp     <- sum(pred_class == "Yes" & te_comm$HasCommercialImpact == "No")
+  fn     <- sum(pred_class == "No"  & te_comm$HasCommercialImpact == "Yes")
+  prec   <- ifelse(tp + fp == 0, 0, tp / (tp + fp))
+  recall <- ifelse(tp + fn == 0, 0, tp / (tp + fn))
+  f1     <- ifelse(prec + recall == 0, 0,
+                   2 * prec * recall / (prec + recall))
+  tibble(Threshold = thr, Precision = prec, Recall = recall, F1 = f1)
+}) |> list_rbind()
+
+opt_thr <- thresh_df$Threshold[which.max(thresh_df$F1)]
+cat(sprintf("F1-optimal threshold: %.2f  |  Max F1: %.4f\n",
+            opt_thr, max(thresh_df$F1)))
+
+thresh_df %>%
+  pivot_longer(c(Precision, Recall, F1),
+               names_to = "Metric", values_to = "Value") %>%
+  ggplot(aes(Threshold, Value, colour = Metric)) +
+  geom_line(linewidth = 0.9) +
+  geom_vline(xintercept = opt_thr,
+             linetype = "dashed", colour = "grey40") +
+  annotate("text", x = opt_thr + 0.02, y = 0.08,
+           label = sprintf("Optimal\n%.2f", opt_thr),
+           hjust = 0, size = 3.2, colour = "grey30") +
+  scale_colour_manual(values = c(F1 = COL_HIGH,
+                                  Precision = COL_POS,
+                                  Recall    = COL_NEG)) +
+  labs(title    = "Precision, Recall, and F1 across classification thresholds",
+       subtitle = "Dashed line: F1-optimal threshold (test set)",
+       x = "Threshold", y = "Score", colour = NULL) +
+  inn_theme()
+```
+
+---
+
+## 3.6 Evaluation at Optimal Threshold
+
+```{r p3-eval, eval=TRUE}
+pred_opt <- factor(ifelse(prob_comm >= opt_thr, "Yes", "No"),
+                   levels = c("No", "Yes"))
+
+cm_opt <- confusionMatrix(pred_opt,
+                           te_comm$HasCommercialImpact,
+                           positive = "Yes")
+print(cm_opt)
+```
+
+```{r p3-metrics-table, eval=TRUE}
+# Default (0.5) vs optimal threshold side by side
+pred_def <- factor(ifelse(prob_comm >= 0.5, "Yes", "No"),
+                   levels = c("No", "Yes"))
+cm_def   <- confusionMatrix(pred_def,
+                             te_comm$HasCommercialImpact,
+                             positive = "Yes")
+
+get_metrics <- function(cm) {
+  tibble(
+    Accuracy    = round(cm$overall["Accuracy"],      4),
+    Precision   = round(cm$byClass["Precision"],     4),
+    Recall      = round(cm$byClass["Recall"],        4),
+    F1          = round(cm$byClass["F1"],            4),
+    Specificity = round(cm$byClass["Specificity"],   4)
+  )
+}
+
+metrics_tbl <- bind_rows(
+  get_metrics(cm_def) %>%
+    mutate(Threshold = "Default (0.50)", .before = 1),
+  get_metrics(cm_opt) %>%
+    mutate(Threshold = sprintf("F1-optimal (%.2f)", opt_thr), .before = 1)
+)
+
+kb(metrics_tbl, "Classification metrics: default vs F1-optimal threshold (test set)")
+```
+
+---
+
+## 3.7 ROC Curve and AUC
+
+```{r p3-roc, eval=TRUE, fig.height=4.5}
+roc_obj <- roc(response  = te_comm$HasCommercialImpact,
+               predictor = prob_comm,
+               levels    = c("No", "Yes"),
+               direction = "<")
+
+auc_val <- auc(roc_obj)
+cat(sprintf("AUC-ROC: %.4f\n", auc_val))
+
+roc_df <- tibble(
+  FPR = 1 - roc_obj$specificities,
+  TPR = roc_obj$sensitivities
+)
+
+ggplot(roc_df, aes(FPR, TPR)) +
+  geom_line(colour = COL_HIGH, linewidth = 1) +
+  geom_abline(slope = 1, intercept = 0,
+              linetype = "dashed", colour = "grey60") +
+  annotate("text", x = 0.62, y = 0.12,
+           label = sprintf("AUC = %.4f", auc_val),
+           size = 4.5, colour = COL_HIGH, fontface = "bold") +
+  labs(title    = "ROC curve — HasCommercialImpact (RF, upsampled)",
+       subtitle = "Test set; dashed line = random classifier",
+       x = "False Positive Rate (1 - Specificity)",
+       y = "True Positive Rate (Sensitivity)") +
+  inn_theme()
+```
+
+---
+
+## 3.8 (Beyond Requirements) Precision-Recall Curve
+
+```{r p3-pr-curve, eval=TRUE, fig.height=4.5}
+# PR curve is more informative than ROC for severely imbalanced targets:
+# ROC is insensitive to class skew; PR directly measures minority-class retrieval
+base_prec <- mean(te_comm$HasCommercialImpact == "Yes")
+
+pr_plot_df <- thresh_df %>%
+  arrange(Recall) %>%
+  filter(!(Precision == 0 & Recall == 0))
+
+opt_point <- filter(thresh_df, Threshold == opt_thr)
+
+auc_pr <- pr_plot_df %>%
+  arrange(Recall) %>%
+  summarise(auc = sum(diff(Recall) *
+              (head(Precision, -1) + tail(Precision, -1)) / 2)) %>%
+  pull(auc) %>% abs()
+
+ggplot(pr_plot_df, aes(Recall, Precision)) +
+  geom_line(colour = COL_HIGH, linewidth = 1) +
+  geom_hline(yintercept = base_prec,
+             linetype = "dashed", colour = "grey60") +
+  geom_point(data = opt_point, aes(Recall, Precision),
+             colour = COL_NEG, size = 3.5) +
+  annotate("text", x = 0.55, y = base_prec + 0.025,
+           label = sprintf("Random baseline (%.3f)", base_prec),
+           size = 3, colour = "grey40") +
+  annotate("text",
+           x = opt_point$Recall + 0.03,
+           y = opt_point$Precision,
+           label = sprintf("F1-optimal\n(%.2f)", opt_thr),
+           size = 3, colour = COL_NEG) +
+  labs(title    = "Precision-Recall curve — HasCommercialImpact (RF, upsampled)",
+       subtitle = sprintf("AUC-PR = %.4f  |  Random baseline = %.3f",
+                          auc_pr, base_prec),
+       x = "Recall", y = "Precision") +
+  inn_theme()
+
+cat(sprintf("AUC-PR: %.4f  |  Baseline (prevalence): %.4f\n",
+            auc_pr, base_prec))
+```
+
+At the default 0.50 threshold, recall is 2.4% (F1 = 0.042) the model classifies almost everything as negative. Threshold sweep identifies 0.16 as F1-optimal (F1 = 0.186, recall = 0.412, precision = 0.120): 122 of 296 commercial papers are correctly flagged at the cost of 891 false positives. AUC-ROC is 0.593 modest but above the random baseline. The PR-AUC of 0.101 is only 23% above the prevalence baseline of 0.082, a more informative figure under class imbalance. The Kappa of 0.068 confirms that performance only marginally exceeds chance, reflecting how much commercial translation depends on factors outside this feature set.
+
+
+---
+
+## 3.9 Variable Importance: Commercial Impact vs Citation Drivers
+
+```{r p3-compare-drivers, eval=TRUE, fig.height=5.5}
+# Normalise each model's importance to [0, 100] for visual comparability
+imp_cite_norm <- imp_df %>%
+  rename(Importance = PctIncMSE) %>%
+  mutate(Target = "LogCited (Parts 1-2)",
+         Importance_norm = 100 * (Importance - min(Importance)) /
+                           (max(Importance) - min(Importance)))
+
+imp_comm_norm <- imp_comm_df %>%
+  rename(Importance = MeanDecreaseAccuracy) %>%
+  mutate(Target = "HasCommercialImpact (Part 3)",
+         Importance_norm = 100 * (Importance - min(Importance)) /
+                           (max(Importance) - min(Importance)))
+
+imp_combined <- bind_rows(imp_cite_norm, imp_comm_norm)
+
+ggplot(imp_combined,
+       aes(x    = reorder(Predictor, Importance_norm),
+           y    = Importance_norm,
+           fill = Target)) +
+  geom_col(position = "dodge", alpha = 0.9) +
+  scale_fill_manual(values = c("LogCited (Parts 1-2)"           = COL_HIGH,
+                                "HasCommercialImpact (Part 3)"  = COL_LOW)) +
+  coord_flip() +
+  labs(title    = "Variable importance: citation drivers vs commercial impact drivers",
+       subtitle = "Normalised to [0, 100] within each model for scale comparability",
+       x = NULL, y = "Normalised importance", fill = NULL) +
+  inn_theme()
+```
+
+```{r p3-rank-shift-table, eval=TRUE}
+rank_cite <- imp_df %>%
+  mutate(Rank_Citation = row_number()) %>%
+  select(Predictor, Rank_Citation)
+
+rank_comm <- imp_comm_df %>%
+  mutate(Rank_Commercial = row_number()) %>%
+  select(Predictor, Rank_Commercial)
+
+rank_tbl <- full_join(rank_cite, rank_comm, by = "Predictor") %>%
+  mutate(Rank_Shift = Rank_Citation - Rank_Commercial) %>%
+  arrange(Rank_Commercial)
+
+kb(rank_tbl, "Importance rank shift: citation impact (rank 1 = highest) vs commercial impact")
+```
+
+The importance rankings differ substantially across targets. `CorePosition_Mean` rises from rank 4 (citations) to rank 1 (commercial), suggesting core network position is a stronger prerequisite for translational reach than for academic visibility. `DomainCount` shows the most striking shift: ranked last (15th) for citations but 8th for commercial impact. Multi-domain engagement appears to support translational output work bridging scientific domains is better positioned to reach practical applications, consistent with Burt's (1992) structural holes framework. Conversely, `TopicCount` and `TopicPairs`both useful for citation prediction --- fall to the bottom of the commercial ranking. Thematic breadth drives academic citation reach but not commercial translation, indicating the two pathways operate through partially distinct structural mechanisms.
+
+
+---
+
+\newpage
+
+# Part 4: Bias-Variance Trade-Off and Temporal Analysis
+
+## 4.1 Bias-Variance Trade-Off
+
+### 4.1.1 Decision Tree: Varying Complexity Parameter (cp)
+
+```{r p4-bv-tree, eval=TRUE, fig.height=4.5}
+# Refit full tree with 5-fold CV — rpart computes xerror (CV error) internally
+# at every cp split point, so we get train and CV MSE for free from cptable
+set.seed(42)
+tree_bv <- rpart(tree_formula, data = tr,
+                 method  = "anova",
+                 control = rpart.control(cp = 0, minsplit = 20,
+                                         minbucket = 7, xval = 5))
+
+# Root node MSE (variance of y in training set) — used to rescale relative errors
+root_mse <- tree_bv$frame$dev[1] / nrow(tr)
+
+bv_tree_df <- as.data.frame(tree_bv$cptable) %>%
+  as_tibble() %>%
+  rename(Splits     = nsplit,
+         Rel_Train  = `rel error`,
+         Rel_CV     = xerror,
+         CV_SE      = xstd) %>%
+  mutate(
+    Train_MSE = Rel_Train * root_mse,
+    CV_MSE    = Rel_CV    * root_mse,
+    CV_SE_abs = CV_SE     * root_mse,
+    Complexity = seq_len(n())          # proxy axis: 1 = simplest, n = most complex
+  )
+
+# Mark optimal row (1-SE rule)
+best_row  <- which.min(bv_tree_df$Rel_CV)
+thresh_1se <- bv_tree_df$Rel_CV[best_row] + bv_tree_df$CV_SE[best_row]
+opt_row   <- min(which(bv_tree_df$Rel_CV <= thresh_1se))
+
+bv_tree_long <- bv_tree_df %>%
+  select(Splits, Train_MSE, CV_MSE) %>%
+  pivot_longer(c(Train_MSE, CV_MSE),
+               names_to = "Error_Type", values_to = "MSE")
+
+ggplot(bv_tree_long, aes(Splits, MSE, colour = Error_Type)) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 1.5) +
+  geom_vline(xintercept = bv_tree_df$Splits[opt_row],
+             linetype = "dashed", colour = "grey40") +
+  annotate("text",
+           x     = bv_tree_df$Splits[opt_row] + 0.5,
+           y     = max(bv_tree_long$MSE) * 0.95,
+           label = sprintf("Optimal\n(%d splits)", bv_tree_df$Splits[opt_row]),
+           hjust = 0, size = 3.2, colour = "grey30") +
+  scale_colour_manual(values = c(Train_MSE = COL_POS, CV_MSE = COL_HIGH),
+                      labels = c(Train_MSE = "Training MSE", CV_MSE = "5-fold CV MSE")) +
+  labs(title    = "Bias-variance trade-off: decision tree",
+       subtitle = "Training MSE decreases monotonically; CV MSE forms a U-shape",
+       x = "Number of splits (complexity →)", y = "MSE", colour = NULL) +
+  inn_theme()
+```
+
+```{r p4-bv-tree-table, eval=TRUE}
+bv_display <- bv_tree_df %>%
+  select(Splits, CP, Train_MSE, CV_MSE, CV_SE_abs) %>%
+  mutate(across(where(is.numeric), ~ round(., 5))) %>%
+  mutate(Optimal = ifelse(row_number() == opt_row, "<<< optimal", ""))
+
+kb(bv_display, "Decision tree bias-variance table (5-fold CV, 1-SE rule)")
+```
+
+### 4.1.2 Random Forest: Varying `mtry`
+
+```{r p4-bv-rf, eval=TRUE, fig.height=4.5}
+p  <- length(tree_preds)
+mtry_grid <- sort(unique(c(1, 2, floor(p / 4), floor(p / 3), floor(p / 2), p)))
+mtry_grid <- mtry_grid[mtry_grid >= 1 & mtry_grid <= p]
+
+bv_rf_df <- map(mtry_grid, function(m) {
+  set.seed(42)
+  rf_m <- randomForest(tree_formula, data = tr,
+                       ntree = 300, mtry = m,
+                       keep.forest = TRUE)
+  train_preds <- predict(rf_m, newdata = tr)
+  tibble(
+    mtry      = m,
+    Train_MSE = mean((tr$LogCited - train_preds)^2),
+    OOB_MSE   = tail(rf_m$mse, 1)
+  )
+}) |> list_rbind()
+
+cat("RF bias-variance by mtry:\n")
+print(bv_rf_df)
+
+bv_rf_long <- bv_rf_df %>%
+  pivot_longer(c(Train_MSE, OOB_MSE),
+               names_to = "Error_Type", values_to = "MSE")
+
+opt_mtry <- bv_rf_df$mtry[which.min(bv_rf_df$OOB_MSE)]
+
+ggplot(bv_rf_long, aes(mtry, MSE, colour = Error_Type)) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2.5) +
+  geom_vline(xintercept = opt_mtry,
+             linetype = "dashed", colour = "grey40") +
+  annotate("text", x = opt_mtry + 0.15, y = max(bv_rf_long$MSE) * 0.97,
+           label = sprintf("Optimal mtry = %d", opt_mtry),
+           hjust = 0, size = 3.2, colour = "grey30") +
+  scale_colour_manual(values = c(Train_MSE = COL_POS, OOB_MSE = COL_HIGH),
+                      labels = c(Train_MSE = "Training MSE",
+                                 OOB_MSE   = "OOB MSE (unbiased)")) +
+  scale_x_continuous(breaks = mtry_grid) +
+  labs(title    = "Bias-variance trade-off: random forest",
+       subtitle = "Training MSE near zero across all mtry; OOB MSE reveals optimal randomness level",
+       x = "mtry (number of candidate predictors per split)", y = "MSE",
+       colour = NULL) +
+  inn_theme()
+```
+
+### 4.1.3 Bias-Variance Summary
+
+```{r p4-bv-summary, eval=TRUE}
+bv_summary <- tibble(
+  Model   = c("Decision Tree (optimal cp)", "Random Forest (optimal mtry)"),
+  Setting = c(sprintf("cp = %.5f (%d splits)", bv_tree_df$CP[opt_row],
+                       bv_tree_df$Splits[opt_row]),
+              sprintf("mtry = %d of %d predictors", opt_mtry, p)),
+  Train_MSE = c(round(bv_tree_df$Train_MSE[opt_row], 4),
+                round(bv_rf_df$Train_MSE[bv_rf_df$mtry == opt_mtry], 4)),
+  Val_MSE   = c(round(bv_tree_df$CV_MSE[opt_row], 4),
+                round(bv_rf_df$OOB_MSE[bv_rf_df$mtry == opt_mtry], 4)),
+  Val_Type  = c("5-fold CV", "OOB")
+)
+
+kb(bv_summary, "Optimal complexity summary: decision tree vs random forest")
+```
+
+The decision tree's training MSE decreases monotonically from 1.744 at zero splits toward 0.94 at maximum complexity. Five-fold CV-MSE follows a U-shape, reaching its minimum near seven splits (CV-MSE = 1.467) before rising as the model fits training-set noise. The one-SE rule selects cp = 0.00406 at this point; the train/CV gap of 0.018 confirms the pruned tree is well-calibrated and not meaningfully overfit. Beyond 200 splits, CV error climbs above 1.80 while training MSE continues falling a clear illustration of high-variance overfitting.
+
+The random forest's OOB MSE remains near-flat across all tested mtry values (1.41 to 1.44), despite training MSE falling to 0.25 at mtry = 15. Ensemble averaging suppresses the variance that dominates individual tree performance, producing a stable generalisation frontier regardless of mtry. The 0.06-unit OOB advantage over the decision tree is consistent across both OOB and held-out test evaluation, confirming it reflects a genuine performance difference rather than sampling variation.
+
+
+---
+
+## 4.2 Polynomial Analysis: `AuthorCount`
+
+```{r p4-poly-check, eval=TRUE}
+# Year check — only 2 unique values means poly(Year, 2) is undefined
+n_year <- length(unique(df_active$Year))
+cat(sprintf("Unique Year values in df_active: %d (%s)\n",
+            n_year, paste(sort(unique(df_active$Year)), collapse = ", ")))
+cat("poly(Year, 2) requires >= 3 unique values — switching to AuthorCount\n")
+cat(sprintf("Unique AuthorCount values: %d (range: %d - %d)\n",
+            length(unique(df_active$AuthorCount)),
+            min(df_active$AuthorCount), max(df_active$AuthorCount)))
+```
+
+```{r p4-poly-fit, eval=TRUE}
+# Control set: LASSO-selected predictors excluding AuthorCount
+controls <- setdiff(tree_preds, "AuthorCount")
+ctrl_str  <- paste(controls, collapse = " + ")
+
+m_lin  <- lm(as.formula(paste("LogCited ~ AuthorCount +", ctrl_str)),
+             data = df_active)
+m_quad <- lm(as.formula(paste("LogCited ~ poly(AuthorCount, 2) +", ctrl_str)),
+             data = df_active)
+m_cub  <- lm(as.formula(paste("LogCited ~ poly(AuthorCount, 3) +", ctrl_str)),
+             data = df_active)
+
+# Nested model comparison via ANOVA (F-test)
+anova_tbl <- anova(m_lin, m_quad, m_cub)
+print(anova_tbl)
+```
+
+```{r p4-poly-compare-table, eval=TRUE}
+poly_compare <- tibble(
+  Model     = c("Linear (degree 1)", "Quadratic (degree 2)", "Cubic (degree 3)"),
+  Adj_R2    = round(c(summary(m_lin)$adj.r.squared,
+                      summary(m_quad)$adj.r.squared,
+                      summary(m_cub)$adj.r.squared), 5),
+  AIC       = round(c(AIC(m_lin), AIC(m_quad), AIC(m_cub)), 2),
+  BIC       = round(c(BIC(m_lin), BIC(m_quad), BIC(m_cub)), 2),
+  F_p_value = c(NA,
+                round(anova_tbl$`Pr(>F)`[2], 5),
+                round(anova_tbl$`Pr(>F)`[3], 5))
+)
+
+kb(poly_compare, "Nested model comparison: polynomial degree for AuthorCount")
+```
+
+```{r p4-poly-plot, eval=TRUE, fig.height=4.5}
+# Marginal effect of AuthorCount holding all controls at their median
+author_seq <- seq(min(df_active$AuthorCount),
+                  quantile(df_active$AuthorCount, 0.97),
+                  length.out = 100)
+
+median_controls <- df_active %>%
+  summarise(across(all_of(controls), ~ median(., na.rm = TRUE)))
+
+pred_grid <- crossing(AuthorCount = author_seq, median_controls)
+
+pred_lin  <- predict(m_lin,  newdata = pred_grid, interval = "confidence")
+pred_quad <- predict(m_quad, newdata = pred_grid, interval = "confidence")
+
+poly_plot_df <- tibble(
+  AuthorCount = author_seq,
+  Linear      = pred_lin[, "fit"],
+  Quadratic   = pred_quad[, "fit"],
+  Q_lower     = pred_quad[, "lwr"],
+  Q_upper     = pred_quad[, "upr"]
+)
+
+ggplot(poly_plot_df, aes(AuthorCount)) +
+  geom_ribbon(aes(ymin = Q_lower, ymax = Q_upper),
+              fill = COL_HIGH, alpha = 0.15) +
+  geom_line(aes(y = Quadratic, colour = "Quadratic"), linewidth = 1.1) +
+  geom_line(aes(y = Linear,    colour = "Linear"),    linewidth = 0.8,
+            linetype = "dashed") +
+  scale_colour_manual(values = c(Quadratic = COL_HIGH, Linear = "grey60")) +
+  labs(title    = "Effect of AuthorCount on log(CitedCount + 1)",
+       subtitle = "Quadratic fit with 95% CI; controls held at median (df_active)",
+       x = "AuthorCount", y = "Predicted log(CitedCount + 1)",
+       colour = "Model") +
+  inn_theme()
+```
+
+`Year` cannot be used for polynomial analysis `df_active` contains only one unique year value (2009) after filtering, making `poly(Year, 2)` undefined. `AuthorCount` is used as the priority-1 substitute (40 unique values, range 0--106).
+
+Nested ANOVA confirms a significant quadratic term (F = 49.4, p < 0.001; Adj-R$^2$ increases from 0.186 to 0.189) and a smaller but significant cubic improvement (F = 10.1, p = 0.0015). The quadratic fit traces the inverted-U visible in the EDA: predicted citations rise through moderate team sizes before declining, consistent with coordination costs outweighing knowledge-diversity benefits at large `AuthorCount` values.
+
+
+---
+
+## 4.3 Multi-Method Analysis: Stacked Ensemble
+
+```{r p4-multimethod-stacking, eval=TRUE}
+# Stacking correctly requires OUT-OF-FOLD predictions on training data
+# to avoid data leakage into the meta-learner.
+# Pipeline:
+#   Level 0: Decision Tree + Random Forest (base learners)
+#   Level 1: Linear regression on stacked out-of-fold predictions (meta-learner)
+
+set.seed(42)
+n_tr    <- nrow(tr)
+k_folds <- 5
+fold_id <- sample(rep(1:k_folds, length.out = n_tr))
+
+# Containers for out-of-fold predictions
+oof_tree <- numeric(n_tr)
+oof_rf   <- numeric(n_tr)
+
+for (fold in 1:k_folds) {
+  idx_val  <- which(fold_id == fold)
+  idx_train <- which(fold_id != fold)
+
+  # Tree base learner
+  tree_fold <- rpart(tree_formula, data = tr[idx_train, ],
+                     method  = "anova",
+                     control = rpart.control(cp = bv_tree_df$CP[opt_row]))
+  oof_tree[idx_val] <- predict(tree_fold, newdata = tr[idx_val, ])
+
+  # RF base learner (reduced ntree for speed in CV loop)
+  set.seed(42 + fold)
+  rf_fold <- randomForest(tree_formula, data = tr[idx_train, ],
+                          ntree = 200, mtry = opt_mtry)
+  oof_rf[idx_val] <- predict(rf_fold, newdata = tr[idx_val, ])
+}
+
+cat(sprintf("OOF Tree MSE: %.4f\n", mean((tr$LogCited - oof_tree)^2)))
+cat(sprintf("OOF RF   MSE: %.4f\n", mean((tr$LogCited - oof_rf)^2)))
+```
+
+```{r p4-meta-learner, eval=TRUE}
+# Train meta-learner on out-of-fold predictions
+meta_tr <- tibble(
+  y         = tr$LogCited,
+  pred_tree = oof_tree,
+  pred_rf   = oof_rf
+)
+
+m_meta <- lm(y ~ pred_tree + pred_rf, data = meta_tr)
+cat("Meta-learner (stacking weights):\n")
+print(summary(m_meta)$coefficients)
+
+# Evaluate full stacked model on test set
+te_pred_tree <- predict(tree_pruned, newdata = te)
+te_pred_rf   <- predict(m_rf,        newdata = te)
+te_meta_df   <- tibble(pred_tree = te_pred_tree, pred_rf = te_pred_rf)
+te_pred_stack <- predict(m_meta, newdata = te_meta_df)
+
+stack_mse  <- mean((te$LogCited - te_pred_stack)^2)
+stack_r2   <- 1 - sum((te$LogCited - te_pred_stack)^2) /
+                  sum((te$LogCited - mean(te$LogCited))^2)
+
+# Collate all model test performance
+final_compare <- tibble(
+  Model     = c("Decision Tree", "Random Forest", "Stacked Ensemble"),
+  Test_MSE  = round(c(mse_tree, mse_rf, stack_mse), 4),
+  Test_RMSE = round(c(sqrt(mse_tree), sqrt(mse_rf), sqrt(stack_mse)), 4),
+  Test_R2   = round(c(r2_tree, r2_rf, stack_r2), 4)
+)
+
+kb(final_compare, "Full model comparison: tree, RF, and stacked ensemble (test set)")
+```
+
+```{r p4-nested-cv-explanation, eval=TRUE, fig.height=4.5}
+# Visualise the stacked vs individual model predictions on test set
+pred_compare_df <- tibble(
+  Actual    = te$LogCited,
+  Tree      = te_pred_tree,
+  RF        = te_pred_rf,
+  Stacked   = te_pred_stack
+) %>%
+  pivot_longer(-Actual, names_to = "Model", values_to = "Predicted")
+
+ggplot(pred_compare_df, aes(Actual, Predicted, colour = Model)) +
+  geom_point(alpha = 0.2, size = 0.6) +
+  geom_abline(slope = 1, intercept = 0,
+              linetype = "dashed", colour = "grey50") +
+  facet_wrap(~ Model, ncol = 3) +
+  scale_colour_manual(values = c(Tree    = COL_NEG,
+                                  RF      = COL_HIGH,
+                                  Stacked = COL_POS),
+                      guide = "none") +
+  labs(title    = "Actual vs predicted log(CitedCount + 1): three models on test set",
+       subtitle = "Dashed line = perfect prediction; stacking pools both base learner signals",
+       x = "Actual", y = "Predicted") +
+  inn_theme()
+```
+
+```{r p4-cv-note, eval=TRUE}
+# Cross-validation strategy summary for multi-method pipeline
+cv_note <- tibble(
+  Stage        = c("Base learner tuning (Part 2)",
+                   "Stacking OOF generation (Part 4.3)",
+                   "Meta-learner evaluation"),
+  CV_Method    = c("10-fold CV via rpart xval / RF OOB",
+                   "5-fold CV — out-of-fold predictions on training set",
+                   "Hold-out test set (30%) — never seen in any training step"),
+  Purpose      = c("Select optimal cp and mtry",
+                   "Generate unbiased level-0 predictions for meta-learner",
+                   "Final unbiased estimate of stacked model performance"),
+  Leakage_Risk = c("None — CV folds internal to training set",
+                   "None — OOF predictions exclude the predicted observation",
+                   "None — test set held out from start")
+)
+
+kb(cv_note, "Cross-validation strategy across the multi-method pipeline")
+```
+
+A two-level stacked ensemble (base learners: pruned tree + random forest; meta-learner: OLS on out-of-fold predictions) achieves test MSE = 1.403 and R$^2$ = 0.185 a marginal gain over the standalone forest (1.409 / 0.181). The meta-learner assigns weight $\approx$0.88 to the RF and $\approx$0.19 to the tree, so the ensemble is close to a down-weighted forest rather than a complementary combination. Stacking offers larger gains when base learners are more diverse. The leakage-free OOF protocol (5-fold on training data only) ensures the meta-learner never trains on in-sample predictions, with the held-out 30% test set reserved for final unbiased evaluation.
+
+
+---
+
+\newpage
+
+# Code Explanation
+
+
+
+## Preprocessing
+
+The raw CSV is loaded with `read_csv()`. Structural NA values in the four collaboration-network columns (`Degree_Avg`, `Core_Number_Avg`, `PageRank_Avg`, `Betweenness_Avg`) are filled with zero using `mutate(across(..., ~ replace_na(., 0)))`; these NAs arise from single-author records where no co-author network exists and are not random. Two constant columns, `BridgingScore_Mean` and `BridgingPairs`, are confirmed 100% zero via `stopifnot()` and excluded from all predictor matrices through the `EXCLUDE` vector. `CitedCount` is log-transformed to `log(CitedCount + 1)`, with the offset retaining uncited records. The two-track convention`df_full` for EDA, `df_active <- df_full %>% filter(NoveltyScore_v1 > 0)` for novelty and network models is stated at every point of use.
+
+## Key Packages and Functions
+
+`glmnet::cv.glmnet()` fits LASSO with 10-fold cross-validation (`standardize = TRUE`); coefficients are extracted at `lambda.min` via `coef(cvfit, s = "lambda.min")`. `rpart::rpart()` grows a full regression tree (`cp = 0`) and `prune()` reduces it using the one-SE rule from the internal `cptable`. `randomForest::randomForest()` builds 500 trees with `importance = TRUE`; permutation importance is retrieved via `importance(..., type = 1)`. Partial dependence uses `pdp::partial()`. Classification relies on `caret::createDataPartition()` for stratified splits, `caret::upSample()` for minority over-sampling, and `pROC::roc()` for the ROC curve. `MASS` is never loaded as a library; `MASS::lda()` is called with its namespace prefix to avoid masking `dplyr::select()`.
+
+## Validation and Debugging
+
+Dimensions and positive-class rates are printed after every split with `cat(sprintf(...))`. The `stopifnot()` assertions on constant columns catch dataset variants with non-zero values. Train and test `HighCitation` rates are compared immediately after partitioning; agreement within 0.01 confirms stratification. For the stacked ensemble, out-of-fold Tree and RF MSEs are printed before training the meta-learner to verify both base learners are individually reasonable.
+
+## Hyperparameter Choices
+
+`lambda.min` is preferred over `lambda.1se` to maximise predictive accuracy and retain more variables for interpretation. The decision tree complexity parameter is selected by the one-SE rule from 5-fold CV. The random forest uses `mtry = floor(p / 3)` (standard regression default) and `ntree = 500`; the OOB convergence plot confirms stability before 500 trees. The classification threshold is swept 0.05--0.95 in steps of 0.01; the F1-optimal value is selected via `which.max(thresh_df$F1)`. `AuthorCount` replaces `Year` in the polynomial analysis because `df_active` contains only one unique year, making `poly(Year, 2)` undefined.
+
+## Use of Generative AI
+
+This report was produced under the ITAO7103 AMBER policy. Claude (Anthropic) was consulted for structuring written interpretations, resolving R code errors, and diagnosing knitting issues (including LaTeX rendering conflicts and chunk output formatting). All analytical decisions variable selection, method choice, threshold tuning, and conclusions are the author's own. The dataset was not uploaded to any AI tool.
+
+
+---
+
+\newpage
+
+# Conclusion
+
+Across all four parts, network position and collaboration structure consistently outperform novelty as predictors of academic citation impact. `Consolidation_Mean`, `CorePosition_Mean`, and `CombinationNovelty` dominate random forest importance rankings, while `AuthorCount` drives the primary decision tree split. `NoveltyScore_v1` contributes a real but secondary signal whose marginal effect plateaus at high value spartial support for Uzzi et al.'s (2013) inverted-U, constrained by the short two-year observation window and the biomedical corpus.
+
+Commercial and academic impact are driven by distinct mechanisms. `CorePosition_Mean` matters most for commercial translation; `DomainCount` largely irrelevant for citations ranks eighth for commercial impact. These patterns are consistent with Burt's (1992) structural advantage framework: knowledge-domain bridging supports translational reach in ways that pure thematic breadth does not.
+
+The random forest outperforms the decision tree and stacking adds only marginal value, with an R$^2$ ceiling near 0.19 reflecting unmeasured citation drivers beyond the available features.
+
+\newpage
+
+# References
+
+Burt, R. S. (1992). *Structural holes: The social structure of competition*. Harvard University Press.
+
+Fleming, L. (2001). Recombinant uncertainty in technological search. *Management Science*, 47(1), 117--132.
+
+James, G., Witten, D., Hastie, T., & Tibshirani, R. (2023). *An introduction to statistical learning* (2nd ed.). Springer.
+
+Liu, M., Bu, Y., Chen, C., Xu, J., Li, D., Leng, Y., Freeman, R. B., Meyer, E. T., Yoon, W., & Larivière, V. (2018). The role of authors' connections in knowledge networks on the outcome of scientific collaborations. *Journal of Informetrics*, 12(4), 1061--1074.
+
+Uzzi, B., Mukherjee, S., Stringer, M., & Jones, B. (2013). Atypical combinations and scientific impact. *Science*, 342(6157), 468--472.
+
+Wuchty, S., Jones, B. F., & Uzzi, B. (2007). The increasing dominance of teams in production of knowledge. *Science*, 316(5827), 1036--1039.
